@@ -1,0 +1,110 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'none'; base-uri 'none'; form-action 'none'"><title>Instagram likes exporter</title><style>
+*{box-sizing:border-box}body{font:15px/1.6 system-ui,sans-serif;background:#f7f8fa;color:#18202b;margin:0}main{max-width:780px;margin:48px auto;padding:0 20px}h1{font-size:30px;line-height:1.2;margin-bottom:8px}h2{font-size:17px;margin:0 0 10px}.panel{background:white;border:1px solid #dbe0e6;border-radius:12px;padding:22px;margin:20px 0}.sub{color:#586373}input{max-width:100%;margin:12px 0}button{border:0;border-radius:8px;padding:11px 16px;background:#203c78;color:#fff;font:inherit;cursor:pointer}button:disabled{opacity:.4;cursor:not-allowed}.buttons{display:flex;gap:10px;flex-wrap:wrap}pre{white-space:pre-wrap;overflow-wrap:anywhere;background:#f4f6f9;padding:14px;border-radius:8px;max-height:420px;overflow:auto;font:13px/1.5 monospace}#status{white-space:pre-wrap}label{font-weight:600}code{font-size:.94em}
+</style></head><body><main><h1>Instagram likes exporter</h1><div class="sub">Convert recorded Likes responses into JSON. Everything runs locally in this browser; no requests are sent.</div><section class="panel"><h2>1. Select your Network recording</h2><label for="file">Chrome HAR file(s)</label><br><input id="file" type="file" accept=".har,.json,application/json" multiple><p class="sub">Capture the initial Likes screen and subsequent liked_next requests as you scroll. Keep HAR files private: sanitized recordings may still contain sensitive request body fields.</p></section><section class="panel"><h2>2. Export</h2><p id="status" role="status">Choose a HAR file to begin.</p><div class="buttons"><button id="all" disabled>Download all liked posts</button><button id="reels" disabled>Download Reels only</button></div><p class="sub">Only captured records with a valid shortcode are exported. Shared dates are not like dates. The tool cannot verify that your entire history has loaded.</p><pre id="preview" hidden></pre></section></main><script>
+'use strict';
+function unquote(s){try{return JSON.parse(s)}catch{return s.slice(1,-1).replace(/\\u([0-9a-f]{4})/gi,(_,x)=>String.fromCharCode(parseInt(x,16))).replace(/\\(["\\/])/g,'$1')}}
+function readList(text,start){
+  if(text[start]!=='(')return null;
+  let depth=1,quote=false,esc=false,from=start+1,parts=[];
+  for(let i=start+1;i<text.length;i++){
+    const c=text[i];
+    if(quote){if(esc)esc=false;else if(c==='\\')esc=true;else if(c==='"')quote=false;continue}
+    if(c==='"'){quote=true;continue}
+    if(c==='(')depth++;
+    else if(c===')'){if(--depth===0){parts.push(text.slice(from,i).trim());return {parts,end:i+1}}}
+    else if(c===','&&depth===1){parts.push(text.slice(from,i).trim());from=i+1}
+  }return null;
+}
+function value(s){if(s.startsWith('"'))return unquote(s);const m=s.match(/^\(ety,\s*(-?\d+)\s*\)$/);if(m)return Number(m[1]);if(/^\d+$/.test(s))return Number(s);if(s==='null')return null;return s;}
+function normalize(record){
+  const code=record.media_code;
+  if(typeof code!=='string'||! /^[A-Za-z0-9_-]+$/.test(code))return null;
+  const label=typeof record.accessibility_label==='string'?record.accessibility_label:'';
+  const product=record.media_product_type??null;
+  const reel=String(product).toLowerCase()==='clips'||/^Reel\b/i.test(label);
+  const type=reel?'reel':(Number(record.media_type)===8?'carousel':Number(record.media_type)===1?'photo':Number(record.media_type)===2?'video':'post');
+  const username=label.match(/\bby\s+@([\w.]+)/i)?.[1]??null;
+  const shared=label.match(/\bshared\s+(.+)$/i)?.[1]??null;
+  return {media_id:record.media_id==null?null:String(record.media_id),shortcode:code,url:`https://www.instagram.com/${reel?'reel':'p'}/${code}/`,type,media_product_type:product,media_type:record.media_type??null,username,shared_at:shared,location_name:record.location_name||null};
+}
+function scan(text,add,stats){
+  // Parse the Bloks key list followed by the corresponding value list.
+  const re=/\(dkc\s*,\s*"media_id"\s*,\s*"media_code"/g;
+  for(const m of text.matchAll(re)){
+    stats.candidates++;
+    const keys=readList(text,m.index);if(!keys)continue;
+    let i=keys.end;while(/[\s,]/.test(text[i]||'')&&i<text.length)i++;
+    const vals=readList(text,i);if(!vals||vals.parts[0]!=='dkc'||keys.parts.length!==vals.parts.length)continue;
+    const rec=Object.fromEntries(keys.parts.slice(1).map((k,j)=>[value(k),value(vals.parts[j+1])]));
+    const normalized=normalize(rec);if(normalized)add(normalized);
+  }
+}
+function inspectResponse(raw){
+  const records=new Map(),stats={candidates:0};
+  function add(r){const old=records.get(r.shortcode);if(!old||r.type==='reel')records.set(r.shortcode,r);}
+  function walk(v,depth=0){if(depth>60||v==null)return;
+    if(typeof v==='string'){
+      if(!v.includes('media_code'))return;
+      const s=v.trim();
+      if(/^[\[{]/.test(s)){try{walk(JSON.parse(s),depth+1);return}catch{}}
+      const before=stats.candidates;scan(v,add,stats);
+      if(stats.candidates===before&&v.includes('\\"media_code\\"')){
+        // Some Bloks expressions are stored one additional escaping level deep.
+        const unescaped=v.replace(/\\"/g,'"').replace(/\\u0040/g,'@').replace(/\\\//g,'/');scan(unescaped,add,stats);
+      }
+    }else if(Array.isArray(v))v.forEach(x=>walk(x,depth+1));
+    else if(typeof v==='object'){
+      if('media_id' in v&&'media_code' in v){stats.candidates++;const r=normalize(v);if(r)add(r);}
+      Object.values(v).forEach(x=>walk(x,depth+1));
+    }
+  }
+  const clean=raw.replace(/^\s*for\s*\(;;\)\s*;\s*/,'');
+  try{walk(JSON.parse(clean))}catch{walk(clean)}
+  return {records:[...records.values()],candidates:stats.candidates};
+}
+function analyzeHAR(har){
+  if(!Array.isArray(har?.log?.entries))throw Error('This is not a valid HAR file.');
+  const records=new Map(),stats={matched_requests:0,initial_requests:0,pagination_requests:0,missing_response_bodies:0,failed_requests:0,responses_without_records:0,candidate_records:0};
+  const cursors=new Set();
+  for(const e of har.log.entries){
+    let url;try{url=new URL(e.request.url)}catch{continue}
+    if(!/(^|\.)instagram\.com$/i.test(url.hostname)||!url.pathname.includes('/async/wbloks/fetch/'))continue;
+    const app=url.searchParams.get('appid')||e.request.queryString?.find(p=>p.name==='appid')?.value;
+    if(!['com.instagram.privacy.activity_center.liked_media_screen','com.instagram.privacy.activity_center.liked_next'].includes(app))continue;
+    stats.matched_requests++;
+    if(app.endsWith('liked_next')){
+      stats.pagination_requests++;
+      try{const data=e.request.postData;const p=data?.params?.find(x=>x.name==='params')?.value||new URLSearchParams(data?.text||'').get('params');const c=JSON.parse(p)?.cursor;if(typeof c==='string')cursors.add(c)}catch{}
+    }else stats.initial_requests++;
+    if(e.response?.status<200||e.response?.status>=300){stats.failed_requests++;continue;}
+    const body=e.response?.content;if(!body?.text){stats.missing_response_bodies++;continue;}
+    let raw=body.text;try{if(body.encoding==='base64')raw=new TextDecoder().decode(Uint8Array.from(atob(raw),c=>c.charCodeAt(0)));}catch{stats.missing_response_bodies++;continue;}
+    const found=inspectResponse(raw);stats.candidate_records+=found.candidates;
+    if(!found.records.length)stats.responses_without_records++;
+    for(const r of found.records){const old=records.get(r.shortcode);if(!old||r.type==='reel')records.set(r.shortcode,r);}
+  }
+  return {records:[...records.values()],stats,cursors};
+}
+function combine(results){
+  const map=new Map(),stats={},cursors=new Set();
+  for(const result of results){for(const [k,v] of Object.entries(result.stats))stats[k]=(stats[k]||0)+v;for(const c of result.cursors)cursors.add(c);for(const r of result.records){const old=map.get(r.shortcode);if(!old||r.type==='reel')map.set(r.shortcode,r);}}
+  return {records:[...map.values()],stats:{...stats,distinct_pagination_cursors:cursors.size}};
+}
+function output(result,onlyReels){const posts=result.records.filter(r=>!onlyReels||r.type==='reel');const count=result.records.filter(r=>r.type==='reel').length;return {exported_at:new Date().toISOString(),scope:'captured_likes_responses_only',complete_history_verified:false,total_liked_posts:result.records.length,total_reels:count,total_exported:posts.length,diagnostics:result.stats,[onlyReels?'reels':'posts']:posts};}
+if(typeof document!=='undefined'){
+  const $=id=>document.getElementById(id);let result;
+  $('file').addEventListener('change',async()=>{
+    result=null;$('all').disabled=true;$('reels').disabled=true;$('preview').hidden=true;
+    $('status').textContent='Reading selected HAR files locally...';
+    try{const files=[...$('file').files];if(!files.length){$('status').textContent='Choose a HAR file to begin.';return;}
+      const results=[];for(const file of files)results.push(analyzeHAR(JSON.parse(await file.text())));
+      result=combine(results);const s=result.stats;const reels=result.records.filter(r=>r.type==='reel').length;
+      $('status').textContent=`Unique liked posts: ${result.records.length}\nReels: ${reels}\nOther posts: ${result.records.length-reels}\nInitial requests: ${s.initial_requests}\nPagination requests: ${s.pagination_requests}\nDistinct observed cursors: ${s.distinct_pagination_cursors}\nMissing response bodies: ${s.missing_response_bodies}\nFailed requests: ${s.failed_requests}\nResponses with no parsed records: ${s.responses_without_records}\nCandidate records: ${s.candidate_records}`+(!s.initial_requests?'\nWarning: initial Likes response was not captured.':'')+(!s.pagination_requests?'\nWarning: no pagination responses captured.':'')+(s.responses_without_records?'\nSome responses contain no matched records; they may be empty or use an unsupported layout.':'')+(!result.records.length?'\nNo supported liked-media records found.':'');
+      $('all').disabled=!result.records.length;$('reels').disabled=!reels;$('preview').hidden=!result.records.length;$('preview').textContent=JSON.stringify(result.records.slice(0,3),null,2);
+    }catch(e){$('status').textContent='Could not read file: '+e.message;}
+  });
+  function download(reels){if(!result)return;const url=URL.createObjectURL(new Blob([JSON.stringify(output(result,reels),null,2)],{type:'application/json'}));const a=document.createElement('a');a.href=url;a.download=reels?'instagram-liked-reels.json':'instagram-liked-posts.json';document.body.append(a);a.click();a.remove();setTimeout(()=>URL.revokeObjectURL(url),1000);}
+  $('all').onclick=()=>download(false);$('reels').onclick=()=>download(true);
+}
+</script></body></html>
